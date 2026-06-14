@@ -10,3 +10,7 @@ wheels/
 .venv
 .env
 .claude/
+external_resources/
+
+# Runtime logs / pids
+logs/
