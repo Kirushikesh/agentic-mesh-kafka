@@ -12,6 +12,14 @@ from .models import KafkaMessage
 
 BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092")
 
+# A workspace is one shared topic many agents subscribe to (pub/sub fan-out),
+# in contrast to the per-agent point-to-point topics used for task delegation.
+WORKSPACE_ID = "trip-planning"
+
+
+def workspace_topic(workspace_id: str = WORKSPACE_ID) -> str:
+    return f"workspace.{workspace_id}"
+
 
 def make_producer() -> KafkaProducer:
     return KafkaProducer(
