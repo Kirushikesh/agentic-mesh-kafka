@@ -11,6 +11,16 @@ The book argues that for dynamic agents that start, stop, scale, and relocate,
 This project proves that out: four independent LangGraph agents collaborate on a
 trip-planning request, talking to each other **only through Kafka topics**.
 
+It demonstrates **both** interaction patterns from the book:
+
+1. **Task-based (point-to-point)** — a user messages one agent; that agent
+   orchestrates by delegating sub-tasks to specific agents over their dedicated
+   queues. *(See "Task-based mode" below.)*
+2. **Goal-oriented (workspace / pub-sub)** — a user posts a goal to a shared
+   workspace topic; every agent sees it, independently decides whether its
+   capability is relevant, and contributes its slice back — emergent
+   coordination with **no orchestrator**. *(See "Workspace mode" below.)*
+
 ## The scenario — Weekend Trip Planner
 
 Four independent agents, each its own process listening on its own Kafka topic:
@@ -92,17 +102,22 @@ pending sub-call, so parallel delegations never get mixed up.
 
 ## Running it
 
+First, start Kafka (shared by both modes):
+
 ```bash
-# 1. Start Kafka (Zookeeper + broker + Kafka UI) in Podman
 podman machine start                 # first time only
 podman-compose up -d
 #    If the kafka container raced ahead of Zookeeper and exited:
 #    podman start swarm-kafka
+```
 
-# 2. Start the registry + all four agents (background, logs in ./logs)
+### Task-based mode (point-to-point)
+
+```bash
+# Start the registry + all four agents (background, logs in ./logs)
 ./start_swarm.sh
 
-# 3. Send a trip-planning request and watch the swarm collaborate
+# Send a trip-planning request and watch the swarm collaborate
 uv run python -m kafka_swarm_communication.demo
 #    or a custom request:
 uv run python -m kafka_swarm_communication.demo "Plan a 3-night trip from Delhi to Goa on 2026-08-01"
@@ -110,12 +125,40 @@ uv run python -m kafka_swarm_communication.demo "Plan a 3-night trip from Delhi 
 # Watch the agent-to-agent choreography live:
 tail -f logs/flight_agent.log
 
-# Inspect topics & messages visually:  http://localhost:8080  (Kafka UI)
-
-# 4. Tear down
 ./stop_swarm.sh          # stops registry + agents
-podman-compose down      # stops Kafka
 ```
+
+### Workspace mode (goal-oriented, pub-sub)
+
+```bash
+# Start the registry + all four agents joined to the shared workspace topic
+./start_workspace.sh
+
+# Post a goal; every agent self-selects its slice and contributes back
+uv run python -m kafka_swarm_communication.workspace_demo
+#    or a custom goal:
+uv run python -m kafka_swarm_communication.workspace_demo "Plan a beach day in Goa on 2026-08-01"
+
+# Watch an agent decide-to-respond and contribute:
+tail -f logs/flight_agent-ws.log
+
+./stop_swarm.sh          # stops registry + agents
+```
+
+Inspect topics & messages visually at **http://localhost:8080** (Kafka UI) in
+either mode. When finished, `podman-compose down` stops Kafka.
+
+### How workspace mode maps to the book (Ch. 10 "Workspaces")
+
+| Book concept                                       | Implementation here                                          |
+| -------------------------------------------------- | ------------------------------------------------------------ |
+| Workspace = one **shared queue** many agents join  | One `workspace.<id>` topic; each agent uses a **unique consumer group** for pub/sub fan-out |
+| Messages grouped by **goal_id (GID)**              | `WorkspaceMessage` carries `workspace_id` + `goal_id`        |
+| Agents **decide to respond** (LLM relevance)       | An LLM gate: "does this goal need *my* capability, not yet covered?" |
+| **No orchestrator**; emergent coordination         | Each agent self-selects its slice and posts back in parallel |
+| `respond-to-workspace` for results                 | Agent publishes its contribution back to the workspace topic |
+| Avoid **message storms / loops**                   | (a) ignore own messages, (b) LLM "already covered" gate, (c) per-goal response cap |
+| Goal lifecycle `ready → working → complete`        | Registry tracks goal state; demo client completes on inactivity timeout |
 
 ## Project layout
 
@@ -126,22 +169,30 @@ src/kafka_swarm_communication/
   registry_client.py   # HTTP client agents use to reach the registry
   kafka_bus.py         # Kafka producer/consumer helpers
   runner.py            # AgentRunner: create_agent graph + HITL interrupts + Kafka threads
-  agents.py            # The 4 agents and their mock domain tools
-  run_agent.py         # Launch one agent as a process
-  demo.py              # User entry point (sends a task, awaits the reply)
+  workspace_runner.py  # WorkspaceAgent: goal-oriented, decide-to-respond, respond-to-workspace
+  agents.py            # The 4 agents and their mock domain tools (shared by both modes)
+  run_agent.py         # Launch one agent in task-based mode
+  run_workspace_agent.py  # Launch one agent in workspace mode
+  demo.py              # Task-based entry point (sends a task, polls the registry until done)
+  workspace_demo.py    # Workspace entry point (posts a goal, observes contributions)
 docker-compose.yml     # Kafka stack (Zookeeper + broker + Kafka UI)
-start_swarm.sh         # Start registry + all agents
-stop_swarm.sh          # Stop them
+start_swarm.sh         # Start registry + agents (task-based mode)
+start_workspace.sh     # Start registry + agents (workspace mode)
+stop_swarm.sh          # Stop registry + agents (either mode)
 ```
 
 ## Notes & non-goals
 
-This is a faithful but minimal demo of the *task-based* interaction pattern. It
-deliberately leaves out the rest of the Agentic Mesh: the interactions server,
-the workspace / goal-oriented (pub-sub) pattern, user alerts, authentication,
-policy enforcement, and durable storage (the registry and the agent
-checkpointers are in-memory). The agent build uses `create_agent` with
-`HumanInTheLoopMiddleware`: `send_to_agent` interrupts the graph, the worker
-does the Kafka round-trip, and the reply is fed back via a `respond` decision —
-using the `tool_call_id` as the `step_id` correlation key and the
-`conversation_id` as the `thread_id`.
+This is a faithful but minimal demo of the *task-based* and *goal-oriented*
+interaction patterns. It deliberately leaves out the rest of the Agentic Mesh:
+the interactions server, user alerts, authentication, policy enforcement, and
+durable storage beyond the per-agent SQLite checkpoint stores (the goal/workspace
+state is in-memory in the registry). The task-based agent build uses
+`create_agent` with `HumanInTheLoopMiddleware`: `send_to_agent` interrupts the
+graph, the worker does the Kafka round-trip, and the reply is fed back via a
+`respond` decision — using the `tool_call_id` as the `step_id` correlation key
+and the `conversation_id` as the `thread_id`. The goal-oriented mode instead
+broadcasts on a shared workspace topic where each agent independently decides to
+respond. In the book, the two patterns **coexist** (an agent can both join
+workspaces and delegate point-to-point); this demo keeps each mode separate for
+clarity.

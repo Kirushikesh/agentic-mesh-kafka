@@ -32,3 +32,30 @@ class StoredMessage(BaseModel):
     name: Optional[str] = None           # set to the source agent on relayed context
     tool_calls: Optional[list[dict]] = None
     tool_call_id: Optional[str] = None
+
+
+# --------------------------------------------------------------------------- #
+# Workspace / goal-oriented collaboration (Agentic Mesh Ch. 9 data model)
+# --------------------------------------------------------------------------- #
+class Goal(BaseModel):
+    workspace_id: str
+    goal_id: str
+    name: str
+    description: str
+    state: str = "ready"                 # ready | working | complete
+    timestamp: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class WorkspaceMessage(BaseModel):
+    """A message broadcast on a workspace topic, scoped to one goal."""
+    workspace_id: str
+    goal_id: str
+    message_id: str
+    participant_id: str                  # author: a user or an agent name
+    content: str
+    interaction_id: Optional[str] = None
+    timestamp: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )

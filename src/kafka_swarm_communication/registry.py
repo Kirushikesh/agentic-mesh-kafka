@@ -12,12 +12,13 @@ Run with:  uv run uvicorn kafka_swarm_communication.registry:app --port 8000
 """
 import os
 import sqlite3
+import uuid
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from .models import AgentInfo, StoredMessage
+from .models import AgentInfo, Goal, StoredMessage, WorkspaceMessage
 
 CHECKPOINT_DIR = Path(os.environ.get("CHECKPOINT_DIR", "data/checkpoints"))
 
@@ -25,6 +26,10 @@ app = FastAPI(title="Agentic Mesh Registry")
 
 # name -> AgentInfo
 _agents: dict[str, AgentInfo] = {}
+# goal_id -> Goal  (goal-oriented workspace mode)
+_goals: dict[str, Goal] = {}
+# goal_id -> ordered list of workspace messages
+_workspace_messages: dict[str, list[WorkspaceMessage]] = {}
 
 
 def _store_path(name: str) -> str:
@@ -127,3 +132,47 @@ def get_conversation(
         raw = _read_raw(name, cid)
         out.extend(_relay_view(raw, name) if relay else _raw_view(raw))
     return out
+
+
+# ----- workspaces / goals (goal-oriented collaboration) ------------------- #
+@app.post("/goals")
+def create_goal(name: str, description: str, workspace_id: str | None = None) -> Goal:
+    workspace_id = workspace_id or str(uuid.uuid4())
+    goal = Goal(
+        workspace_id=workspace_id,
+        goal_id=str(uuid.uuid4()),
+        name=name,
+        description=description,
+    )
+    _goals[goal.goal_id] = goal
+    _workspace_messages[goal.goal_id] = []
+    return goal
+
+
+@app.get("/goals/{goal_id}")
+def get_goal(goal_id: str) -> Goal:
+    if goal_id not in _goals:
+        raise HTTPException(404, f"goal {goal_id} not found")
+    return _goals[goal_id]
+
+
+@app.patch("/goals/{goal_id}/state")
+def set_goal_state(goal_id: str, state: str) -> Goal:
+    if goal_id not in _goals:
+        raise HTTPException(404, f"goal {goal_id} not found")
+    _goals[goal_id].state = state
+    return _goals[goal_id]
+
+
+@app.get("/goals/{goal_id}/messages")
+def get_workspace_messages(goal_id: str) -> list[WorkspaceMessage]:
+    return _workspace_messages.get(goal_id, [])
+
+
+@app.post("/goals/{goal_id}/messages")
+def append_workspace_message(goal_id: str, msg: WorkspaceMessage) -> dict:
+    _workspace_messages.setdefault(goal_id, []).append(msg)
+    # First message moves a goal from ready -> working.
+    if goal_id in _goals and _goals[goal_id].state == "ready":
+        _goals[goal_id].state = "working"
+    return {"status": "appended", "count": len(_workspace_messages[goal_id])}
