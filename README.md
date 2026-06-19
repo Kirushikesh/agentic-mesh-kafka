@@ -35,24 +35,40 @@ aggregates everything into one plan. No routing is hardcoded.
 | Messages are **small**; context lives in registry  | Envelope carries just the prompt; history fetched from registry |
 | **Registry** is the system of record               | `registry.py` — a small FastAPI service (roster + history)    |
 | Agents **discover** collaborators                  | `discover_agents()` tool → queries the registry               |
-| **Interaction ID + step ID** correlate replies     | `step_id` = the LangGraph `tool_call_id`; replies echo it back |
+| **conversation ID** is the shared key            | `conversation_id` = the LangGraph `thread_id`; carried through every delegation |
+| **step ID** correlates each reply                 | `step_id` = the LangGraph `tool_call_id`; replies echo it back |
 | Reply routed to the **owner's** queue              | Receiver publishes a `REPLY` to the envelope's `reply_to` topic |
 | Event-driven over HTTP (agents are dynamic)        | All A2A traffic flows through Kafka; no agent HTTP endpoints   |
 
-### How the deadlock is avoided
+### How async request-reply works (interrupt-based)
 
-Each agent process runs **two threads**:
+The agent is a `create_agent` graph with an `InMemorySaver` checkpointer
+(keyed by `thread_id = conversation_id`). `send_to_agent` is wired to
+`HumanInTheLoopMiddleware` so that **calling it interrupts the graph** instead
+of executing — the "human" answering on behalf of the tool is just another
+agent replying over Kafka. Each agent process runs two threads:
 
-- a **consumer thread** that reads the agent's topic and classifies each
-  message — a `REPLY` matching an outstanding `step_id` wakes the waiting
-  worker (via a `threading.Event`); anything else is a new task;
-- a **worker thread** that runs tasks through the LangGraph graph one at a time.
+- a **consumer thread** that reads the agent's topic: a `REPLY` matching an
+  outstanding `step_id` is filed against its conversation; anything else is a
+  new task;
+- a **worker thread** that drives the graph one turn at a time.
 
-When the graph calls `send_to_agent`, the worker publishes to the target topic
-and **blocks** on the event. The *separate* consumer thread receives the reply
-and sets the event — so the agent never blocks its own inbox. The `step_id`
-(the LangGraph `tool_call_id`) is the correlation key that matches each reply to
-the exact pending sub-call, so parallel delegations never get mixed up.
+The loop per turn is **interrupt → send → gather → resume**:
+
+1. Invoking the graph runs until the LLM calls `send_to_agent` (one or many in
+   a single turn) — the middleware raises **one interrupt** carrying all of
+   those calls.
+2. The worker publishes one Kafka message per call (tagged with the
+   `tool_call_id` as `step_id`) and **forgets** — no thread is parked; the
+   graph's state lives in the checkpointer.
+3. The consumer thread files each reply by `step_id`. Once **all** replies for
+   that batch are in, it enqueues a resume.
+4. The worker **resumes once** with one `respond` decision per call (in order),
+   feeding each reply back as its tool result. The graph runs on — interrupting
+   again for the next batch, or finishing.
+
+The `step_id` is the correlation key that matches each reply to the exact
+pending sub-call, so parallel delegations never get mixed up.
 
 ## Architecture
 
@@ -109,7 +125,7 @@ src/kafka_swarm_communication/
   registry.py          # FastAPI registry service (roster + history)
   registry_client.py   # HTTP client agents use to reach the registry
   kafka_bus.py         # Kafka producer/consumer helpers
-  runner.py            # AgentRunner: LangGraph graph + Kafka threads + correlation
+  runner.py            # AgentRunner: create_agent graph + HITL interrupts + Kafka threads
   agents.py            # The 4 agents and their mock domain tools
   run_agent.py         # Launch one agent as a process
   demo.py              # User entry point (sends a task, awaits the reply)
@@ -123,7 +139,9 @@ stop_swarm.sh          # Stop them
 This is a faithful but minimal demo of the *task-based* interaction pattern. It
 deliberately leaves out the rest of the Agentic Mesh: the interactions server,
 the workspace / goal-oriented (pub-sub) pattern, user alerts, authentication,
-policy enforcement, and durable storage (the registry is in-memory). The agent
-build uses LangGraph's `StateGraph` directly (rather than `create_agent`) so the
-`tool_node` can intercept `send_to_agent`, do the Kafka round-trip, and use the
-`tool_call_id` as the `step_id` correlation key.
+policy enforcement, and durable storage (the registry and the agent
+checkpointers are in-memory). The agent build uses `create_agent` with
+`HumanInTheLoopMiddleware`: `send_to_agent` interrupts the graph, the worker
+does the Kafka round-trip, and the reply is fed back via a `respond` decision —
+using the `tool_call_id` as the `step_id` correlation key and the
+`conversation_id` as the `thread_id`.

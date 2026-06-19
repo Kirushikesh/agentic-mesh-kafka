@@ -1,20 +1,22 @@
 """Demo client — acts as the user kicking off a trip-planning request.
 
-Sends a task to flight_agent over Kafka and waits for the final reply on its
-own ephemeral reply topic (same request-reply pattern the agents use).
+There is no user-facing reply queue. The user's message goes to the entry agent
+over Kafka, and the client then *polls the registry* — which reads the entry
+agent's checkpoint by conversation_id — until the agent produces a final answer
+(an AI message with content and no pending tool calls). This is how a real UI
+would surface progress: the checkpoint is the conversation, so you just read it.
 
 Usage:
     uv run python -m kafka_swarm_communication.demo
     uv run python -m kafka_swarm_communication.demo "Plan a trip from Delhi to Goa this weekend"
 """
-import json
 import sys
+import time
 import uuid
 
 from dotenv import load_dotenv
-from kafka import KafkaConsumer
 
-from .kafka_bus import BOOTSTRAP, make_producer, publish
+from .kafka_bus import make_producer, publish
 from .models import KafkaMessage
 from .registry_client import RegistryClient
 
@@ -25,52 +27,49 @@ DEFAULT_QUERY = (
     "I want flights, a hotel, something fun to do in the evening, and tell me "
     "the weather."
 )
+ENTRY_AGENT = "flight_agent"
+POLL_INTERVAL_S = 1.0
+TIMEOUT_S = 180
 
 
 def main():
     query = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_QUERY
-
+    conversation_id = str(uuid.uuid4())
     registry = RegistryClient()
-    conversation_id = registry.create_conversation()
-    reply_topic = f"user-reply-{uuid.uuid4().hex[:8]}"
-    step_id = str(uuid.uuid4())
 
-    consumer = KafkaConsumer(
-        reply_topic,
-        bootstrap_servers=BOOTSTRAP,
-        group_id=f"{reply_topic}-group",
-        value_deserializer=lambda v: json.loads(v.decode("utf-8")),
-        auto_offset_reset="earliest",  # unique topic → safe, never miss the reply
-        enable_auto_commit=True,
-        consumer_timeout_ms=180_000,
-    )
-
+    # The message just goes to the agent's queue — no reply_to, no reply topic.
     task = KafkaMessage(
         conversation_id=conversation_id,
-        interaction_id=str(uuid.uuid4()),
-        step_id=step_id,
         owner="user",
-        collaborator="flight_agent",
+        collaborator=ENTRY_AGENT,
         state="WORKING",
         prompt=query,
-        reply_to=reply_topic,
     )
-
     producer = make_producer()
-    print(f"\n[user] → flight_agent (conv {conversation_id[:8]}): {query}\n")
-    publish(producer, "flight_agent", task)
-    print("[user] waiting for the swarm to plan your trip...\n")
+    print(f"\n[user] → {ENTRY_AGENT} (conv {conversation_id[:8]}): {query}\n")
+    publish(producer, ENTRY_AGENT, task)
+    print(f"[user] polling {ENTRY_AGENT}'s conversation until it finishes...\n")
 
-    for record in consumer:
-        msg = KafkaMessage(**record.value)
-        if msg.state == "REPLY" and msg.step_id == step_id:
-            print("=" * 70)
-            print("FINAL TRIP PLAN")
-            print("=" * 70)
-            print(msg.results)
+    deadline = time.time() + TIMEOUT_S
+    seen = 0
+    while time.time() < deadline:
+        msgs = registry.get_history(conversation_id, agent=ENTRY_AGENT)  # faithful view
+        for m in msgs[seen:]:                       # live progress as the checkpoint grows
+            if m.type == "ai" and m.tool_calls:
+                calls = ", ".join(tc.get("name", "?") for tc in m.tool_calls)
+                print(f"  · {ENTRY_AGENT} is calling: {calls}")
+            elif m.type == "tool":
+                print(f"  · tool result: {m.content[:70].strip()}...")
+        seen = len(msgs)
+
+        if msgs and msgs[-1].type == "ai" and msgs[-1].content and not msgs[-1].tool_calls:
+            print("\n" + "=" * 70 + "\nFINAL TRIP PLAN\n" + "=" * 70)
+            print(msgs[-1].content)
             print("=" * 70)
             return
-    print("[user] timed out waiting for a reply.")
+        time.sleep(POLL_INTERVAL_S)
+
+    print("[user] timed out waiting for the agent to finish.")
 
 
 if __name__ == "__main__":

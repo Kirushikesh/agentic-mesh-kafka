@@ -4,8 +4,7 @@ from pydantic import BaseModel, Field
 
 
 class KafkaMessage(BaseModel):
-    conversation_id: str
-    interaction_id: str
+    conversation_id: str                 # = LangGraph thread_id (shared across the mesh)
     step_id: Optional[str] = None       # maps 1:1 to LangGraph tool_call["id"]
     owner: str                           # agent that initiated this interaction
     collaborator: str                    # agent receiving this message
@@ -30,5 +29,6 @@ class AgentInfo(BaseModel):
 class StoredMessage(BaseModel):
     type: str                            # human | ai | tool | system
     content: str
+    name: Optional[str] = None           # set to the source agent on relayed context
     tool_calls: Optional[list[dict]] = None
     tool_call_id: Optional[str] = None
