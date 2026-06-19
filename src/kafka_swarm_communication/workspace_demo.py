@@ -1,10 +1,16 @@
 """Demo client for goal-oriented WORKSPACE collaboration.
 
 The user posts ONE goal to the shared workspace. Every subscribed agent sees it,
-independently decides whether its capability is relevant, contributes its slice
-back to the workspace, and stays quiet otherwise — emergent coordination with no
-orchestrator. The client observes the live feed and, after a period of inactivity,
-marks the goal complete and prints the assembled result.
+independently decides (via an LLM relevance gate) whether its capability is
+relevant, contributes its slice back to the workspace, and stays quiet otherwise
+— emergent coordination with no orchestrator. The client observes the live feed
+and, after a period of inactivity, marks the goal complete and prints the
+assembled result.
+
+Messages ride the same `KafkaMessage` envelope used for point-to-point tasks
+(owner = participant, prompt = content, conversation_id = goal_id); the registry
+feed is the durable record. The agents are the *same* unified AgentRunner
+processes started by start_swarm.sh — no separate workspace launcher.
 
 Usage:
     uv run python -m kafka_swarm_communication.workspace_demo
@@ -19,7 +25,7 @@ from dotenv import load_dotenv
 from kafka import KafkaConsumer
 
 from .kafka_bus import BOOTSTRAP, WORKSPACE_ID, make_producer, publish, workspace_topic
-from .models import WorkspaceMessage
+from .models import KafkaMessage, WorkspaceMessage
 from .registry_client import RegistryClient
 
 load_dotenv()
@@ -36,7 +42,10 @@ def main():
     topic = workspace_topic(WORKSPACE_ID)
     registry = RegistryClient()
 
-    goal = registry.create_goal(name="Trip planning", description=goal_text)
+    # Pin the goal's workspace_id to the topic's id so the two agree.
+    goal = registry.create_goal(
+        name="Trip planning", description=goal_text, workspace_id=WORKSPACE_ID
+    )
     print(f"\n[user] created goal {goal.goal_id[:8]} in workspace '{topic}'")
     print(f"[user] GOAL: {goal_text}\n")
 
@@ -51,30 +60,40 @@ def main():
         consumer_timeout_ms=2000,
     )
 
-    # Post the opening message — broadcast to every agent in the workspace.
+    # Post the opening message — feed first (durable super-context), then broadcast
+    # to every agent in the workspace on the same KafkaMessage envelope.
     producer = make_producer()
-    opening = WorkspaceMessage(
+    opening_id = str(uuid.uuid4())
+    registry.append_workspace_message(goal.goal_id, WorkspaceMessage(
         workspace_id=WORKSPACE_ID,
         goal_id=goal.goal_id,
-        message_id=str(uuid.uuid4()),
+        message_id=opening_id,
         participant_id="user",
         content=goal_text,
-    )
-    registry.append_workspace_message(goal.goal_id, opening)
-    publish(producer, topic, opening)
+    ))
+    publish(producer, topic, KafkaMessage(
+        conversation_id=goal.goal_id,
+        goal_id=goal.goal_id,
+        message_id=opening_id,
+        owner="user",
+        collaborator=topic,
+        state="WORKING",
+        prompt=goal_text,
+        reply_to=topic,
+    ))
     print("[user] goal posted. Watching agents collaborate...\n")
 
-    contributions: list[WorkspaceMessage] = []
+    contributions: list[KafkaMessage] = []
     last_activity = time.time()
     while time.time() - last_activity < QUIET_SECONDS:
         for record in consumer:
-            msg = WorkspaceMessage(**record.value)
-            if msg.goal_id != goal.goal_id or msg.participant_id == "user":
+            msg = KafkaMessage(**record.value)
+            if msg.goal_id != goal.goal_id or msg.owner == "user":
                 continue
             contributions.append(msg)
             last_activity = time.time()
-            print(f"  ◀ {msg.participant_id} contributed:\n    "
-                  + msg.content.replace("\n", "\n    ") + "\n")
+            print(f"  ◀ {msg.owner} contributed:\n    "
+                  + (msg.prompt or "").replace("\n", "\n    ") + "\n")
         # consumer_timeout_ms breaks the inner loop every 2s so we can re-check quiet time.
 
     registry.set_goal_state(goal.goal_id, "complete")
@@ -82,7 +101,7 @@ def main():
     print(f"GOAL COMPLETE — {len(contributions)} agent contributions")
     print("=" * 70)
     for c in contributions:
-        print(f"\n## {c.participant_id}\n{c.content}")
+        print(f"\n## {c.owner}\n{c.prompt}")
     print("\n" + "=" * 70)
 
 

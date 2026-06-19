@@ -17,12 +17,29 @@ Design (faithful to Agentic Mesh Ch.9/10), interrupt-based:
   * Messages on the wire stay small (just the prompt); cross-agent context lives
     in the registry and is fetched when a new task arrives (book: "the first
     thing an agent does is retrieve the conversation history").
+
+The same runner also handles goal-oriented **workspace** mode (Ch.10). The agent
+subscribes to its own point-to-point topic *and* any workspace topics; the source
+topic of each message is the only switch:
+
+  * Own topic → task delegation as above.
+  * Workspace topic → first an LLM **decide-to-respond** gate (structured output)
+    over the goal's shared feed; if it elects to respond, the agent runs the same
+    create_agent graph and posts its contribution back to the workspace (which is
+    its `reply_to`). It may still delegate point-to-point mid-plan.
+
+Context differs by mode. Point-to-point seeds one owner's (sanitized) trajectory,
+once, on first contact. Workspace has no single owner: the durable "super-context"
+is the goal's shared feed in the registry, so a workspace response runs on a
+**fresh thread** (`goal_id:message_id`) seeded with the *full current feed* every
+time — the feed is the memory, the checkpoint is just that response's scratch.
 """
 from __future__ import annotations
 
 import queue
 import sqlite3
 import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
@@ -30,21 +47,32 @@ from typing import Callable
 from langchain.agents import create_agent
 from langchain.agents.middleware import HumanInTheLoopMiddleware, TodoListMiddleware
 from langchain.chat_models import init_chat_model
-from langchain.messages import AIMessage, AnyMessage, HumanMessage
+from langchain.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
 from langchain.tools import tool
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
+from pydantic import BaseModel
 
-from .kafka_bus import make_consumer, make_producer, publish
-from .models import AgentInfo, KafkaMessage
+from .kafka_bus import make_consumer, make_producer, publish, workspace_topic
+from .models import AgentInfo, KafkaMessage, WorkspaceMessage
 from .registry_client import RegistryClient
+
+
+class _RespondDecision(BaseModel):
+    """Structured verdict from the workspace decide-to-respond gate."""
+    respond: bool
+    reason: str
 
 
 @dataclass
 class _Origin:
-    """Where to send the final answer for a conversation we're working on."""
+    """Where to send the final answer for a conversation we're working on.
+    For a workspace response, goal_id/workspace_id are set and reply_to is the
+    workspace topic; the answer is posted back as a workspace contribution."""
     reply_to: str | None
     reply_step_id: str | None
+    goal_id: str | None = None
+    workspace_id: str | None = None
 
 
 @dataclass
@@ -64,11 +92,14 @@ class AgentRunner:
         system_prompt: str,
         domain_tools: list[Callable],
         model: str = "openai:gpt-4o-mini",
+        workspaces: list[str] | None = None,
     ):
         self.name = name
         self.topic = name
         self.description = description
         self.capabilities = capabilities
+        # Workspace topics this agent also subscribes to (goal-oriented mode).
+        self._workspace_topics = [workspace_topic(w) for w in (workspaces or [])]
 
         self.registry = RegistryClient()
         self.producer = make_producer()
@@ -91,6 +122,7 @@ class AgentRunner:
         checkpointer = SqliteSaver(conn)
 
         llm = init_chat_model(model, temperature=0)
+        self._llm = llm                      # also used for the decide-to-respond gate
         tools = self._build_tools(domain_tools)
         self._agent = create_agent(
             model=llm,
@@ -180,7 +212,11 @@ class AgentRunner:
         with self._lock:
             origin = self._origins.pop(cid, None)
         print(f"[{self.name}] task complete (conv {cid[:8]})")
-        if origin and origin.reply_to:
+        if origin and origin.goal_id:
+            # Workspace contribution: append to the goal feed (the durable
+            # super-context) FIRST, then broadcast it on the workspace topic.
+            self._post_to_workspace(origin, answer)
+        elif origin and origin.reply_to:
             publish(self.producer, origin.reply_to, KafkaMessage(
                 conversation_id=cid,
                 step_id=origin.reply_step_id,
@@ -190,6 +226,30 @@ class AgentRunner:
                 results=answer,
                 complete_timestamp=datetime.now(timezone.utc).isoformat(),
             ))
+
+    def _post_to_workspace(self, origin: _Origin, content: str) -> None:
+        """Write a contribution to the goal feed and broadcast it (feed first, so
+        any agent that re-engages sees a complete super-context)."""
+        mid = str(uuid.uuid4())
+        self.registry.append_workspace_message(origin.goal_id, WorkspaceMessage(
+            workspace_id=origin.workspace_id or "",
+            goal_id=origin.goal_id,
+            message_id=mid,
+            participant_id=self.name,
+            content=content,
+        ))
+        publish(self.producer, origin.reply_to, KafkaMessage(
+            conversation_id=origin.goal_id,
+            goal_id=origin.goal_id,
+            message_id=mid,
+            owner=self.name,
+            collaborator=origin.reply_to,
+            state="WORKING",
+            prompt=content,
+            reply_to=origin.reply_to,
+            complete_timestamp=datetime.now(timezone.utc).isoformat(),
+        ))
+        print(f"[{self.name}] → posted to workspace (goal {origin.goal_id[:8]})")
 
     def _start_task(self, msg: KafkaMessage) -> None:
         cid = msg.conversation_id
@@ -217,6 +277,80 @@ class AgentRunner:
         result = self._agent.invoke({"messages": messages}, config=config)
         self._drive(cid, config, result)
 
+    def _start_workspace_response(self, msg: KafkaMessage, workspace_id: str) -> None:
+        """Respond to a workspace message: a fresh thread seeded with the *full*
+        current goal feed (the super-context), posting back to the workspace."""
+        # Fresh thread per response so re-engagement always reflects the latest
+        # feed — no stale private checkpoint, no dedup bookkeeping needed.
+        cid = f"{msg.goal_id}:{msg.message_id}"
+        config = {"configurable": {"thread_id": cid}}
+        with self._lock:
+            self._origins[cid] = _Origin(
+                reply_to=msg.reply_to, reply_step_id=None,
+                goal_id=msg.goal_id, workspace_id=workspace_id,
+            )
+        print(f"[{self.name}] responding in workspace (goal {msg.goal_id[:8]})")
+
+        # The whole goal feed is the shared context. Each prior post becomes a
+        # named human message (the user's stays anonymous); the triggering message
+        # is already in the feed (posters append before publishing).
+        messages: list[AnyMessage] = []
+        seen_ids = set()
+        for wm in self.registry.get_workspace_messages(msg.goal_id):
+            seen_ids.add(wm.message_id)
+            if wm.participant_id == "user":
+                messages.append(HumanMessage(content=wm.content))
+            else:
+                messages.append(HumanMessage(content=wm.content, name=wm.participant_id))
+        if msg.message_id not in seen_ids:        # safety against a feed/publish race
+            messages.append(HumanMessage(content=msg.prompt or "", name=msg.owner))
+
+        result = self._agent.invoke({"messages": messages}, config=config)
+        self._drive(cid, config, result)
+
+    # ----- workspace decide-to-respond ---------------------------------------
+    def _handle_workspace(self, msg: KafkaMessage) -> None:
+        if msg.owner == self.name:                 # never react to our own posts
+            return
+        goal = self.registry.get_goal(msg.goal_id)
+        if goal.state == "complete":               # closed goals accept nothing
+            return
+        feed = self.registry.get_workspace_messages(msg.goal_id)
+        if not self._should_respond(goal, feed, msg):
+            print(f"[{self.name}] decided NOT to respond (goal {msg.goal_id[:8]})")
+            return
+        self._start_workspace_response(msg, goal.workspace_id)
+
+    def _should_respond(self, goal, feed: list, msg: KafkaMessage) -> bool:
+        """LLM relevance gate (structured output): is there a sub-task for *this*
+        agent's capability that isn't already covered in the feed?"""
+        transcript = "\n".join(f"{m.participant_id}: {m.content}" for m in feed) or "(empty)"
+        gate = self._llm.with_structured_output(_RespondDecision)
+        try:
+            verdict = gate.invoke([
+                SystemMessage(
+                    f"You are {self.name}. {self.description} "
+                    f"Your capabilities: {', '.join(self.capabilities)}.\n"
+                    "You are one of several specialist agents subscribed to a shared "
+                    "workspace, collaborating on a multi-part goal with NO central "
+                    "coordinator. Each specialist handles only its own part.\n"
+                    "Decide: does the goal include a sub-task within YOUR capability "
+                    "that has NOT yet been provided in the workspace so far? Respond "
+                    "true only if you should contribute that part; false if your part "
+                    "is already covered or the goal needs nothing from you."
+                ),
+                HumanMessage(
+                    f"GOAL: {goal.name} — {goal.description}\n\n"
+                    f"WORKSPACE SO FAR:\n{transcript}\n\n"
+                    f"NEW MESSAGE from {msg.owner}: {msg.prompt}"
+                ),
+            ])
+            print(f"[{self.name}] gate: respond={verdict.respond} — {verdict.reason}")
+            return verdict.respond
+        except Exception as e:
+            print(f"[{self.name}] gate error, not responding: {e!r}")
+            return False
+
     def _resume(self, cid: str) -> None:
         with self._lock:
             batch = self._batches.pop(cid)
@@ -231,10 +365,16 @@ class AgentRunner:
 
     # ----- threads -----------------------------------------------------------
     def _consumer_loop(self):
-        consumer = make_consumer(self.topic, group_id=f"{self.name}-group")
-        print(f"[{self.name}] listening on topic '{self.topic}'")
+        topics = [self.topic, *self._workspace_topics]
+        consumer = make_consumer(*topics, group_id=f"{self.name}-group")
+        print(f"[{self.name}] listening on topics {topics}")
         for record in consumer:
             msg = KafkaMessage(**record.value)
+            # Source topic is the switch: a workspace topic → decide-to-respond;
+            # our own topic → task delegation (or a reply to one of ours).
+            if record.topic != self.topic:
+                self._jobs.put(("ws", msg))
+                continue
             if msg.state == "REPLY" and msg.step_id:
                 ready_cid = None
                 with self._lock:
@@ -257,6 +397,8 @@ class AgentRunner:
             try:
                 if kind == "task":
                     self._start_task(payload)            # type: ignore[arg-type]
+                elif kind == "ws":
+                    self._handle_workspace(payload)      # type: ignore[arg-type]
                 else:
                     self._resume(payload)                # type: ignore[arg-type]
             except Exception as e:  # keep the agent alive across failures

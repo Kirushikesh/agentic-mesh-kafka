@@ -39,10 +39,12 @@ class RegistryClient:
         return [StoredMessage(**m) for m in resp.json()]
 
     # ----- workspaces / goals -------------------------------------------- #
-    def create_goal(self, name: str, description: str) -> Goal:
-        resp = self._http.post(
-            "/goals", params={"name": name, "description": description}
-        )
+    def create_goal(self, name: str, description: str,
+                    workspace_id: str | None = None) -> Goal:
+        params = {"name": name, "description": description}
+        if workspace_id:
+            params["workspace_id"] = workspace_id
+        resp = self._http.post("/goals", params=params)
         resp.raise_for_status()
         return Goal(**resp.json())
 

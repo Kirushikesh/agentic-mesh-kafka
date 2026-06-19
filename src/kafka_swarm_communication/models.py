@@ -13,6 +13,13 @@ class KafkaMessage(BaseModel):
     parameters: Optional[dict] = None
     results: Optional[str] = None        # reply content (set on REPLY messages)
     reply_to: Optional[str] = None       # topic to send the reply back to
+    # Workspace (goal-oriented pub/sub) fields. Populated only when this envelope
+    # rides a workspace topic: owner = participant, prompt = content,
+    # conversation_id = goal_id. The workspace itself is identified by the topic
+    # and the goal record, so it isn't repeated here. A message is treated as a
+    # workspace message by the topic it arrives on, not by these fields.
+    goal_id: Optional[str] = None
+    message_id: Optional[str] = None
     start_timestamp: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )

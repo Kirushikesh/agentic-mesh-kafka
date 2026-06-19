@@ -8,6 +8,7 @@ import sys
 from dotenv import load_dotenv
 
 from .agents import AGENTS
+from .kafka_bus import WORKSPACE_ID
 from .runner import AgentRunner
 
 load_dotenv()
@@ -25,6 +26,11 @@ def main():
         capabilities=cfg["capabilities"],
         system_prompt=cfg["system_prompt"],
         domain_tools=cfg["domain_tools"],
+        # Every agent also joins the default workspace, so the same process serves
+        # both point-to-point tasks and goal-oriented collaboration (the two
+        # patterns coexist, per Ch.10). Which one runs is decided by the demo you
+        # launch — demo.py (task) or workspace_demo.py (goal).
+        workspaces=[WORKSPACE_ID],
     )
     runner.start()
 

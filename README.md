@@ -1,10 +1,11 @@
 # Kafka Swarm Communication
 
 A working demonstration of **Kafka-based agent-to-agent communication** in a
-swarm (peer-to-peer, no central orchestrator), implementing the *task-based
-interaction* pattern from **Chapter 10 ("Interaction Management") of _Agentic
-Mesh: The GenAI-Powered Autonomous Agent Ecosystem_** by Eric Broda and David
-Broda (O'Reilly).
+swarm (peer-to-peer, no central orchestrator), implementing the agent
+interaction patterns from **Chapters 8–10 of _Agentic Mesh: The GenAI-Powered
+Autonomous Agent Ecosystem_** by Eric Broda and David Broda (O'Reilly) — the
+workspace UX (Ch. 8), the registry data model (Ch. 9), and interaction
+management (Ch. 10).
 
 The book argues that for dynamic agents that start, stop, scale, and relocate,
 **event-driven Kafka messaging beats direct HTTP** for agent-to-agent calls.
@@ -43,24 +44,26 @@ aggregates everything into one plan. No routing is hardcoded.
 | -------------------------------------------------- | ------------------------------------------------------------- |
 | Each agent has its own **named queue**             | One Kafka topic per agent, named after the agent              |
 | Messages are **small**; context lives in registry  | Envelope carries just the prompt; history fetched from registry |
-| **Registry** is the system of record               | `registry.py` — a small FastAPI service (roster + history)    |
+| **Registry** is the system of record               | `registry.py` — a FastAPI service that **owns persistence**: it provisions one SQLite checkpoint store per agent and reads history back from them |
 | Agents **discover** collaborators                  | `discover_agents()` tool → queries the registry               |
 | **conversation ID** is the shared key            | `conversation_id` = the LangGraph `thread_id`; carried through every delegation |
 | **step ID** correlates each reply                 | `step_id` = the LangGraph `tool_call_id`; replies echo it back |
-| Reply routed to the **owner's** queue              | Receiver publishes a `REPLY` to the envelope's `reply_to` topic |
+| Reply routed to the **owner's** queue              | Receiver publishes a `REPLY` to the envelope's `reply_to` topic; the user's result has no reply topic — the client **polls the registry** until the entry agent's checkpoint shows a final answer |
 | Event-driven over HTTP (agents are dynamic)        | All A2A traffic flows through Kafka; no agent HTTP endpoints   |
 
 ### How async request-reply works (interrupt-based)
 
-The agent is a `create_agent` graph with an `InMemorySaver` checkpointer
-(keyed by `thread_id = conversation_id`). `send_to_agent` is wired to
-`HumanInTheLoopMiddleware` so that **calling it interrupts the graph** instead
-of executing — the "human" answering on behalf of the tool is just another
-agent replying over Kafka. Each agent process runs two threads:
+The agent is a `create_agent` graph with a `SqliteSaver` checkpointer whose store
+is **provisioned and owned by the registry** (keyed by `thread_id =
+conversation_id`). `send_to_agent` is wired to `HumanInTheLoopMiddleware` so that
+**calling it interrupts the graph** instead of executing — the "human" answering
+on behalf of the tool is just another agent replying over Kafka. Each agent
+process runs two threads:
 
-- a **consumer thread** that reads the agent's topic: a `REPLY` matching an
-  outstanding `step_id` is filed against its conversation; anything else is a
-  new task;
+- a **consumer thread** subscribed to the agent's own topic *and* the shared
+  workspace topic: a message off a workspace topic goes to the decide-to-respond
+  gate; on the agent's own topic, a `REPLY` matching an outstanding `step_id` is
+  filed against its conversation and anything else is a new task;
 - a **worker thread** that drives the graph one turn at a time.
 
 The loop per turn is **interrupt → send → gather → resume**:
@@ -84,15 +87,21 @@ pending sub-call, so parallel delegations never get mixed up.
 
 ```
                 ┌─────────────────────────────┐
-                │   Registry (FastAPI :8000)   │  roster + conversation history
+                │   Registry (FastAPI :8000)   │  roster + goals/feed;
+                │                              │  owns one SQLite store per agent
                 └─────────────────────────────┘
-                      ▲ register / discover / history
-                      │
+              register / discover ▲   ▲ reads checkpoints
+              + poll for result   │   │ (history)
+                                  │   └────────────┐
    user ──Kafka──▶ flight_agent ──Kafka──▶ hotel_agent
-   (reply topic) ◀──            ──Kafka──▶ event_agent
-                                ──Kafka──▶ weather_agent
+       (no reply topic;          ──Kafka──▶ event_agent
+        polls the registry)      ──Kafka──▶ weather_agent
                       every arrow is a Kafka topic; replies echo step_id
 ```
+
+In workspace mode the same agents also subscribe to one shared `workspace.<id>`
+topic (pub/sub fan-out); a posted goal is seen by all, and each decides for
+itself whether to contribute.
 
 ## Prerequisites
 
@@ -130,17 +139,21 @@ tail -f logs/flight_agent.log
 
 ### Workspace mode (goal-oriented, pub-sub)
 
-```bash
-# Start the registry + all four agents joined to the shared workspace topic
-./start_workspace.sh
+There is **no separate launcher**. The agents started by `start_swarm.sh` are the
+same unified `AgentRunner` processes — they already subscribe to their own
+point-to-point topic *and* the shared workspace topic. Pick the mode by the demo
+you run:
 
-# Post a goal; every agent self-selects its slice and contributes back
+```bash
+# (agents already running from ./start_swarm.sh above)
+
+# Post a goal; every agent independently decides whether to contribute its slice
 uv run python -m kafka_swarm_communication.workspace_demo
 #    or a custom goal:
 uv run python -m kafka_swarm_communication.workspace_demo "Plan a beach day in Goa on 2026-08-01"
 
 # Watch an agent decide-to-respond and contribute:
-tail -f logs/flight_agent-ws.log
+tail -f logs/flight_agent.log
 
 ./stop_swarm.sh          # stops registry + agents
 ```
@@ -152,33 +165,33 @@ either mode. When finished, `podman-compose down` stops Kafka.
 
 | Book concept                                       | Implementation here                                          |
 | -------------------------------------------------- | ------------------------------------------------------------ |
-| Workspace = one **shared queue** many agents join  | One `workspace.<id>` topic; each agent uses a **unique consumer group** for pub/sub fan-out |
-| Messages grouped by **goal_id (GID)**              | `WorkspaceMessage` carries `workspace_id` + `goal_id`        |
-| Agents **decide to respond** (LLM relevance)       | An LLM gate: "does this goal need *my* capability, not yet covered?" |
+| Workspace = one **shared queue** many agents join  | One `workspace.<id>` topic; each agent subscribes with its **per-agent group** → distinct groups give pub/sub fan-out |
+| Messages grouped by **goal_id (GID)**              | The `KafkaMessage` envelope carries `goal_id`; `conversation_id = goal_id` |
+| Agents **decide to respond** (LLM relevance)       | A structured-output LLM gate: "does this goal need *my* capability, not yet covered?" |
 | **No orchestrator**; emergent coordination         | Each agent self-selects its slice and posts back in parallel |
-| `respond-to-workspace` for results                 | Agent publishes its contribution back to the workspace topic |
-| Avoid **message storms / loops**                   | (a) ignore own messages, (b) LLM "already covered" gate, (c) per-goal response cap |
+| `respond-to-workspace` for results                 | The agent's final answer is posted back to the workspace topic + appended to the goal feed |
+| **Super-context** (arrive with history)            | The registry's goal feed is the durable shared memory; each response runs on a fresh thread seeded with the *full* feed |
+| Avoid **message storms / loops**                   | (a) ignore own messages, (b) the LLM "already covered" gate, (c) closed goals accept nothing |
 | Goal lifecycle `ready → working → complete`        | Registry tracks goal state; demo client completes on inactivity timeout |
+| Patterns **coexist** (point-to-point + workspace)  | One `AgentRunner` serves both; a workspace responder may still delegate point-to-point |
 
 ## Project layout
 
 ```
 src/kafka_swarm_communication/
-  models.py            # KafkaMessage envelope, AgentInfo, StoredMessage
-  registry.py          # FastAPI registry service (roster + history)
+  models.py            # KafkaMessage envelope, AgentInfo, StoredMessage, Goal, WorkspaceMessage
+  registry.py          # FastAPI registry service (roster + history + goals/feed)
   registry_client.py   # HTTP client agents use to reach the registry
   kafka_bus.py         # Kafka producer/consumer helpers
-  runner.py            # AgentRunner: create_agent graph + HITL interrupts + Kafka threads
-  workspace_runner.py  # WorkspaceAgent: goal-oriented, decide-to-respond, respond-to-workspace
-  agents.py            # The 4 agents and their mock domain tools (shared by both modes)
-  run_agent.py         # Launch one agent in task-based mode
-  run_workspace_agent.py  # Launch one agent in workspace mode
+  runner.py            # AgentRunner: unified create_agent graph + HITL interrupts +
+                       #   Kafka threads; handles both point-to-point and workspace
+  agents.py            # The 4 agents and their mock domain tools
+  run_agent.py         # Launch one agent (joins its own topic + the shared workspace)
   demo.py              # Task-based entry point (sends a task, polls the registry until done)
   workspace_demo.py    # Workspace entry point (posts a goal, observes contributions)
 docker-compose.yml     # Kafka stack (Zookeeper + broker + Kafka UI)
-start_swarm.sh         # Start registry + agents (task-based mode)
-start_workspace.sh     # Start registry + agents (workspace mode)
-stop_swarm.sh          # Stop registry + agents (either mode)
+start_swarm.sh         # Start registry + agents (serves both modes)
+stop_swarm.sh          # Stop registry + agents
 ```
 
 ## Notes & non-goals
@@ -193,6 +206,7 @@ graph, the worker does the Kafka round-trip, and the reply is fed back via a
 `respond` decision — using the `tool_call_id` as the `step_id` correlation key
 and the `conversation_id` as the `thread_id`. The goal-oriented mode instead
 broadcasts on a shared workspace topic where each agent independently decides to
-respond. In the book, the two patterns **coexist** (an agent can both join
-workspaces and delegate point-to-point); this demo keeps each mode separate for
-clarity.
+respond, seeding each response with the goal's shared feed (the "super-context")
+on a fresh thread. Both patterns run through **one unified `AgentRunner`** — true
+to the book's point that they **coexist** (an agent can both join workspaces and
+delegate point-to-point); you pick the mode by which demo you launch.

@@ -34,13 +34,17 @@ def publish(producer: KafkaProducer, topic: str, msg: KafkaMessage) -> None:
     producer.flush()
 
 
-def make_consumer(topic: str, group_id: str) -> KafkaConsumer:
+def make_consumer(*topics: str, group_id: str,
+                  auto_offset_reset: str = "latest") -> KafkaConsumer:
+    """A consumer subscribed to one or more topics. With a per-agent group_id, a
+    workspace topic shared by several agents fans out (each distinct group gets
+    every message); `record.topic` distinguishes the source on the wire."""
     return KafkaConsumer(
-        topic,
+        *topics,
         bootstrap_servers=BOOTSTRAP,
         group_id=group_id,
         value_deserializer=lambda v: json.loads(v.decode("utf-8")),
-        auto_offset_reset="latest",
+        auto_offset_reset=auto_offset_reset,
         enable_auto_commit=True,
     )
 
