@@ -8,6 +8,12 @@ mkdir -p logs
 export PYTHONUNBUFFERED=1
 AGENTS=(flight_agent hotel_agent event_agent weather_agent)
 
+# Clean any previous generation first so we never stack duplicate agents (which
+# share consumer groups and steal messages) or collide on the registry's port.
+pkill -f "kafka_swarm_communication.run_agent" 2>/dev/null && echo "Cleaned a previous agent generation." || true
+pkill -f "kafka_swarm_communication.registry" 2>/dev/null && echo "Cleaned a previous registry." || true
+sleep 2
+
 echo "Starting registry on :8000..."
 uv run uvicorn kafka_swarm_communication.registry:app --port 8000 --log-level warning \
   > logs/registry.log 2>&1 &
